@@ -142,28 +142,99 @@ function allowedIpList(settings) {
 }
 
 let firebaseDb = null;
+
+function normalizePrivateKey(raw) {
+  if (raw == null) return '';
+  let key = String(raw).trim();
+
+  // Some .env import methods preserve surrounding quotes.
+  if ((key.startsWith('"') && key.endsWith('"')) || (key.startsWith("'") && key.endsWith("'"))) {
+    key = key.slice(1, -1);
+  }
+
+  // Accept both literal \n and actual multiline PEM.
+  key = key.replace(/\\n/g, '\n').replace(/\r\n/g, '\n').trim();
+
+  // If a PEM was accidentally pasted with escaped carriage returns.
+  key = key.replace(/\\r/g, '\r');
+
+  return key;
+}
+
+function firebaseServiceAccountFromEnv() {
+  // Preferred: a complete service-account JSON object in one Vercel variable.
+  const jsonRaw = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+  if (jsonRaw && String(jsonRaw).trim()) {
+    try {
+      const parsed = JSON.parse(String(jsonRaw).trim());
+      return {
+        projectId: String(parsed.project_id || parsed.projectId || '').trim(),
+        clientEmail: String(parsed.client_email || parsed.clientEmail || '').trim(),
+        privateKey: normalizePrivateKey(parsed.private_key || parsed.privateKey),
+        databaseURL: String(
+          parsed.databaseURL ||
+          process.env.FIREBASE_DATABASE_URL ||
+          `https://${parsed.project_id || parsed.projectId}-default-rtdb.firebaseio.com`
+        ).trim()
+      };
+    } catch (e) {
+      throw new Error(`FIREBASE_SERVICE_ACCOUNT_JSON is invalid JSON: ${e.message}`);
+    }
+  }
+
+  return {
+    projectId: required('FIREBASE_PROJECT_ID') || '',
+    clientEmail: required('FIREBASE_CLIENT_EMAIL') || '',
+    privateKey: normalizePrivateKey(process.env.FIREBASE_PRIVATE_KEY),
+    databaseURL: required('FIREBASE_DATABASE_URL') || ''
+  };
+}
+
 function initFirebase() {
-  const projectId = required('FIREBASE_PROJECT_ID');
-  const clientEmail = required('FIREBASE_CLIENT_EMAIL');
-  const privateKey = process.env.FIREBASE_PRIVATE_KEY;
-  const databaseURL = required('FIREBASE_DATABASE_URL');
+  if (firebaseDb) return { configured: true };
 
-  if (!projectId || !clientEmail || !privateKey || !databaseURL) {
-    return { configured: false, reason: 'Firebase Admin credentials are not fully configured' };
+  const cfg = firebaseServiceAccountFromEnv();
+
+  if (!cfg.projectId || !cfg.clientEmail || !cfg.privateKey || !cfg.databaseURL) {
+    const missing = [];
+    if (!cfg.projectId) missing.push('FIREBASE_PROJECT_ID');
+    if (!cfg.clientEmail) missing.push('FIREBASE_CLIENT_EMAIL');
+    if (!cfg.privateKey) missing.push('FIREBASE_PRIVATE_KEY or FIREBASE_SERVICE_ACCOUNT_JSON');
+    if (!cfg.databaseURL) missing.push('FIREBASE_DATABASE_URL');
+    return {
+      configured: false,
+      reason: `Firebase Admin credentials missing: ${missing.join(', ')}`
+    };
   }
 
-  if (!admin.apps.length) {
-    admin.initializeApp({
-      credential: admin.credential.cert({
-        projectId,
-        clientEmail,
-        privateKey: privateKey.replace(/\\n/g, '\n')
-      }),
-      databaseURL
-    });
+  if (!cfg.privateKey.includes('BEGIN PRIVATE KEY') || !cfg.privateKey.includes('END PRIVATE KEY')) {
+    return {
+      configured: false,
+      reason: 'FIREBASE_PRIVATE_KEY is not a valid PEM private key'
+    };
   }
-  firebaseDb = admin.database();
-  return { configured: true };
+
+  try {
+    if (!admin.apps.length) {
+      admin.initializeApp({
+        credential: admin.credential.cert({
+          projectId: cfg.projectId,
+          clientEmail: cfg.clientEmail,
+          privateKey: cfg.privateKey
+        }),
+        databaseURL: cfg.databaseURL
+      });
+    }
+
+    firebaseDb = admin.database();
+    return { configured: true };
+  } catch (error) {
+    firebaseDb = null;
+    return {
+      configured: false,
+      reason: `Firebase Admin initialization failed: ${error?.message || String(error)}`
+    };
+  }
 }
 
 function fb(pathName = '') {
@@ -633,8 +704,14 @@ app.post('/api/admin/login', async (req, res) => {
     await addActivity('Admin logged in', { ip: clientIp(req), username });
     return res.json({ ok: true, requires_2fa: false, username, redirect: '/dashboard.html' });
   } catch (error) {
-    console.error(error);
-    res.status(500).json({ ok: false, error: 'LOGIN_SERVER_ERROR', details: safeError(error) });
+    console.error('Admin login failed:', safeError(error));
+    const message = String(error?.message || '');
+    const status = /Firebase Admin credentials|Firebase Admin initialization|FIREBASE_/i.test(message) ? 503 : 500;
+    res.status(status).json({
+      ok: false,
+      error: status === 503 ? 'FIREBASE_CONFIG_ERROR' : 'LOGIN_SERVER_ERROR',
+      details: safeError(error)
+    });
   }
 });
 
